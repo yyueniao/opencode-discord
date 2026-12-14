@@ -3,11 +3,15 @@ import http from 'node:http'
 import net from 'node:net'
 import {
   createOpencodeClient,
-  type ModelV2Info,
+  type Model,
   type OpencodeClient,
 } from '@opencode-ai/sdk/v2'
 import type { AppConfig } from './config.js'
 import type { Logger } from './logger.js'
+
+type AvailableModel = Pick<Model, 'id' | 'providerID' | 'name' | 'cost'> & {
+  variants: { id: string }[]
+}
 
 export class OpencodeServer {
   private serverProcess: ChildProcess | null = null
@@ -15,7 +19,7 @@ export class OpencodeServer {
   private serverBaseUrl: string | null = null
   private readonly clients = new Map<string, OpencodeClient>()
   private onReady: (() => void) | undefined
-  private modelCache: { models: ModelV2Info[]; expiresAt: number } | null = null
+  private modelCache: { models: AvailableModel[]; expiresAt: number } | null = null
 
   constructor(
     private readonly config: AppConfig,
@@ -100,7 +104,7 @@ export class OpencodeServer {
     return () => this.getOrCreateClient(directory)
   }
 
-  async listModels(): Promise<ModelV2Info[]> {
+  async listModels(): Promise<AvailableModel[]> {
     await this.ensure()
     if (this.modelCache && this.modelCache.expiresAt > Date.now()) {
       return this.modelCache.models
@@ -111,7 +115,7 @@ export class OpencodeServer {
       directory: process.cwd(),
       headers: this.getAuthHeaders(),
     })
-    const result = await client.v2.model.list()
+    const result = await client.provider.list()
     if (result.error) {
       const message =
         typeof result.error === 'object' && result.error && 'message' in result.error
@@ -119,17 +123,25 @@ export class OpencodeServer {
           : 'Failed to list models'
       throw new Error(message)
     }
-    const models = result.data?.data ?? []
+    const connected = new Set(result.data?.connected ?? [])
+    const models = (result.data?.all ?? [])
+      .filter((provider) => connected.has(provider.id))
+      .flatMap((provider) => Object.values(provider.models).map((model) => ({
+        id: model.id,
+        providerID: provider.id,
+        name: model.name,
+        cost: model.cost,
+        variants: Object.keys(model.variants ?? {}).map((id) => ({ id })),
+      })))
     this.modelCache = { models, expiresAt: Date.now() + 30_000 }
     return models
   }
 
-  async listAvailableModels(): Promise<ModelV2Info[]> {
-    const models = await this.listModels()
-    return models.filter((m) => m.enabled !== false)
+  async listAvailableModels(): Promise<AvailableModel[]> {
+    return this.listModels()
   }
 
-  async listFreeModels(): Promise<ModelV2Info[]> {
+  async listFreeModels(): Promise<AvailableModel[]> {
     const models = await this.listAvailableModels()
     const free = models.filter(isFreeModel)
     if (free.length > 0) return free
@@ -189,11 +201,9 @@ export class OpencodeServer {
   }
 }
 
-function isFreeModel(model: ModelV2Info): boolean {
-  if (!model.cost || model.cost.length === 0) return false
-  return model.cost.every(
-    (c) => c.input === 0 && c.output === 0 && c.cache.read === 0 && c.cache.write === 0,
-  )
+function isFreeModel(model: AvailableModel): boolean {
+  const cost = model.cost
+  return cost.input === 0 && cost.output === 0 && cost.cache.read === 0 && cost.cache.write === 0
 }
 
 async function findFreePort(): Promise<number> {
